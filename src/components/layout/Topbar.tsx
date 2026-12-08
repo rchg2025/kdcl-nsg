@@ -4,22 +4,24 @@ import { useState, useEffect } from "react"
 import { Bell, Menu, Search, UserCircle } from "lucide-react"
 
 import Link from "next/link"
-import { getUnreadNotificationCount } from "@/actions/notification"
 import { getDirectImageUrl } from "@/lib/utils"
+import type { CountsPayload } from "./ActivePing"
 
 export default function Topbar({ user }: { user: any }) {
   const [notifCount, setNotifCount] = useState(0)
 
   useEffect(() => {
-    const fetchUnread = async () => {
-      try {
-        const nCount = await getUnreadNotificationCount()
-        setNotifCount(nCount)
-      } catch (e) {}
+    const handleCounts = (e: Event) => {
+      const detail = (e as CustomEvent<CountsPayload>).detail
+      if (detail) setNotifCount(detail.unreadNotifs)
     }
-    fetchUnread()
-    const interval = setInterval(fetchUnread, 8000)
-    return () => clearInterval(interval)
+    window.addEventListener("kdcl:counts-updated", handleCounts)
+    if (window.__kdclCounts) {
+      queueMicrotask(() => {
+        if (window.__kdclCounts) setNotifCount(window.__kdclCounts.unreadNotifs)
+      })
+    }
+    return () => window.removeEventListener("kdcl:counts-updated", handleCounts)
   }, [])
 
   return (

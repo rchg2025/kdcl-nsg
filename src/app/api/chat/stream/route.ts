@@ -8,6 +8,10 @@ import { authOptions } from "@/lib/auth";
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
+const POLL_INTERVAL_MS = 2500;
+const HEARTBEAT_INTERVAL_MS = 20000;
+const MAX_STREAM_LIFETIME_MS = 5 * 60 * 1000;
+
 export async function GET(req: NextRequest) {
   const session = await getServerSession(authOptions);
   if (!session?.user) {
@@ -16,101 +20,159 @@ export async function GET(req: NextRequest) {
 
   const currentUserId = (session.user as any).id;
   const { searchParams } = new URL(req.url);
-  let lastMessageDate = searchParams.get("lastMessageDate") ? new Date(searchParams.get("lastMessageDate") as string) : null;
+  const rawLastDate = searchParams.get("lastMessageDate");
+  let lastMessageDate: Date | null = rawLastDate && !Number.isNaN(Date.parse(rawLastDate))
+    ? new Date(rawLastDate)
+    : null;
 
   const encoder = new TextEncoder();
-  let intervalId: ReturnType<typeof setInterval>;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let maxLifetimeTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+
+  let cleanup = () => {
+    closed = true;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (maxLifetimeTimer) {
+      clearTimeout(maxLifetimeTimer);
+      maxLifetimeTimer = null;
+    }
+  };
 
   const stream = new ReadableStream({
     start(controller) {
-      const send = (data: any) => {
-        if (!closed) {
-          try {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
-          } catch(e) {
-            closed = true;
-          }
+      const closeStream = () => {
+        if (closed) return;
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // Already closed
         }
       };
 
-      send({ type: "connected", message: "Chat SSE connected" });
+      const onAbort = () => closeStream();
+      req.signal.addEventListener("abort", onAbort, { once: true });
 
-      intervalId = setInterval(async () => {
-        if (closed) {
-          clearInterval(intervalId);
+      const originalCleanup = cleanup;
+      cleanup = () => {
+        req.signal.removeEventListener("abort", onAbort);
+        originalCleanup();
+      };
+
+      const sendRaw = (text: string) => {
+        if (closed) return false;
+        try {
+          controller.enqueue(encoder.encode(text));
+          return true;
+        } catch {
+          closeStream();
+          return false;
+        }
+      };
+
+      const send = (data: unknown) => sendRaw(`data: ${JSON.stringify(data)}\n\n`);
+
+      if (!send({ type: "connected", message: "Chat SSE connected" })) return;
+
+      // Heartbeat detects broken sockets even when no messages arrive
+      heartbeatTimer = setInterval(() => {
+        sendRaw(": ping\n\n");
+      }, HEARTBEAT_INTERVAL_MS);
+
+      // Recycle long-lived streams cleanly so closures/buffers cannot accumulate
+      maxLifetimeTimer = setTimeout(() => {
+        closeStream();
+      }, MAX_STREAM_LIFETIME_MS);
+
+      const poll = async () => {
+        if (closed || req.signal.aborted) {
+          closeStream();
           return;
         }
 
         try {
-          // Find all conversations the user participates in
-          const userParticipant = await prisma.conversationParticipant.findMany({
-            where: { userId: currentUserId },
-            select: { conversationId: true, clearedAt: true },
-          });
-          const userConvIds = userParticipant.map(p => p.conversationId);
-
-          if (userConvIds.length > 0) {
-            const where: any = {
-              conversationId: { in: userConvIds },
-            };
-            if (lastMessageDate) {
-              where.createdAt = { gt: lastMessageDate };
-            } else {
-              // First poll - set bookmark to current newest message
-              const newestMessage = await prisma.message.findFirst({
-                where: { conversationId: { in: userConvIds } },
-                orderBy: { createdAt: "desc" },
-              });
-              if (newestMessage) {
-                lastMessageDate = newestMessage.createdAt;
-              } else {
-                lastMessageDate = new Date();
-              }
-              return; // Skip first poll (no old messages)
-            }
-
+          if (!lastMessageDate) {
+            const newestMessage = await prisma.message.findFirst({
+              where: {
+                conversation: {
+                  participants: { some: { userId: currentUserId } },
+                },
+              },
+              orderBy: { createdAt: "desc" },
+              select: { createdAt: true },
+            });
+            lastMessageDate = newestMessage ? newestMessage.createdAt : new Date();
+          } else {
             const newMessages = await prisma.message.findMany({
-              where,
+              where: {
+                conversation: {
+                  participants: { some: { userId: currentUserId } },
+                },
+                createdAt: { gt: lastMessageDate },
+              },
               include: {
                 sender: { select: { id: true, name: true } },
               },
               orderBy: { createdAt: "asc" },
+              take: 100,
             });
 
             if (newMessages.length > 0) {
-              // Filter out messages that are before a user's clearedAt
+              const convIds = Array.from(new Set(newMessages.map(m => m.conversationId)));
+              const participants = await prisma.conversationParticipant.findMany({
+                where: {
+                  userId: currentUserId,
+                  conversationId: { in: convIds },
+                },
+                select: { conversationId: true, clearedAt: true },
+              });
+              const clearedMap = new Map(
+                participants.map(p => [p.conversationId, p.clearedAt])
+              );
+
               const filtered = newMessages.filter(msg => {
-                const participant = userParticipant.find(p => p.conversationId === msg.conversationId);
-                if (participant?.clearedAt && new Date(msg.createdAt) <= new Date(participant.clearedAt)) {
-                  return false;
-                }
-                return true;
+                const clearedAt = clearedMap.get(msg.conversationId);
+                return !(clearedAt && msg.createdAt <= clearedAt);
               });
 
               lastMessageDate = newMessages[newMessages.length - 1].createdAt;
-              
+
               if (filtered.length > 0) {
                 send({ type: "messages", data: filtered });
               }
             }
           }
-        } catch (err) {
-          // Suppress DB errors in loop
+        } catch {
+          // Suppress transient DB errors in loop
+        } finally {
+          if (!closed && !req.signal.aborted) {
+            pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+          }
         }
-      }, 800); // Poll every 800ms for fast-feeling chat
+      };
+
+      pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
     },
     cancel() {
-      closed = true;
-      clearInterval(intervalId);
+      cleanup();
     },
   });
 
   return new NextResponse(stream, {
     headers: {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-cache, no-transform",
       "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
     },
   });
 }

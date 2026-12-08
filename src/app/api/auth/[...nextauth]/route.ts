@@ -3,19 +3,35 @@ import { authOptions } from "@/lib/auth"
 import GoogleProvider from "next-auth/providers/google"
 import { prisma } from "@/lib/prisma"
 
+const GOOGLE_OAUTH_CACHE_TTL_MS = 60_000
+let cachedGoogleCreds: { clientId?: string; clientSecret?: string; expiresAt: number } | null = null
+
+async function getGoogleOAuthCreds() {
+  if (cachedGoogleCreds && cachedGoogleCreds.expiresAt > Date.now()) {
+    return cachedGoogleCreds
+  }
+  const rows = await prisma.systemSetting.findMany({
+    where: { key: { in: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"] } }
+  })
+  const map = new Map(rows.map(r => [r.key, r.value]))
+  cachedGoogleCreds = {
+    clientId: map.get("GOOGLE_CLIENT_ID")?.trim(),
+    clientSecret: map.get("GOOGLE_CLIENT_SECRET")?.trim(),
+    expiresAt: Date.now() + GOOGLE_OAUTH_CACHE_TTL_MS,
+  }
+  return cachedGoogleCreds
+}
+
 const handler = async (req: any, res: any) => {
-  const [googleClientId, googleClientSecret] = await Promise.all([
-    prisma.systemSetting.findUnique({ where: { key: "GOOGLE_CLIENT_ID" } }),
-    prisma.systemSetting.findUnique({ where: { key: "GOOGLE_CLIENT_SECRET" } })
-  ])
+  const { clientId, clientSecret } = await getGoogleOAuthCreds()
 
   const providers = [...authOptions.providers]
 
-  if (googleClientId?.value && googleClientSecret?.value) {
+  if (clientId && clientSecret) {
     providers.push(
       GoogleProvider({
-        clientId: googleClientId.value.trim(),
-        clientSecret: googleClientSecret.value.trim()
+        clientId,
+        clientSecret
       })
     )
   }

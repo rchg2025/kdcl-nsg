@@ -84,22 +84,20 @@ export async function getPendingEvidenceCount() {
 export async function getRejectedEvaluationsCount() {
   try {
     await checkSupervisor()
-    const evidences = await prisma.evidence.findMany({
-      where: { status: "APPROVED" },
-      select: {
-        evaluations: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-          select: { isApproved: true }
-        }
-      }
-    })
-    
-    return evidences.filter(ev => {
-      if (!ev.evaluations || ev.evaluations.length === 0) return false
-      return !ev.evaluations[0].isApproved
-    }).length
-  } catch (error) {
+    const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count
+      FROM "Evidence" e
+      WHERE e."status" = 'APPROVED'
+        AND (
+          SELECT ev."isApproved"
+          FROM "Evaluation" ev
+          WHERE ev."evidenceId" = e."id"
+          ORDER BY ev."createdAt" DESC
+          LIMIT 1
+        ) = false
+    `
+    return rows[0]?.count ?? 0
+  } catch {
     return 0
   }
 }

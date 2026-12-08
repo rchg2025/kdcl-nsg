@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getServerSession } from "next-auth"
+import { Readable } from "stream"
 import { authOptions } from "@/lib/auth"
-import { uploadFileToDrive } from "@/lib/drive"
+import { uploadFileStreamToDrive } from "@/lib/drive"
 
 export const maxDuration = 60
+
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024 // 15MB per file to prevent VPS RAM exhaustion
 
 export async function POST(req: NextRequest) {
   try {
@@ -15,9 +18,9 @@ export async function POST(req: NextRequest) {
     let formData: FormData
     try {
       formData = await req.formData()
-    } catch (parseErr: any) {
+    } catch {
       return NextResponse.json(
-        { error: "Không thể đọc dữ liệu tệp tin. File có thể quá lớn (tối đa ~4.5MB)." },
+        { error: "Không thể đọc dữ liệu tệp tin. File có thể quá lớn." },
         { status: 413 }
       )
     }
@@ -27,13 +30,24 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Chưa cung cấp file" }, { status: 400 })
     }
 
+    for (const file of files) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        return NextResponse.json(
+          { error: `Tệp "${file.name}" vượt quá giới hạn 15MB qua máy chủ.` },
+          { status: 413 }
+        )
+      }
+    }
+
     const viewLinks: string[] = []
 
     for (const file of files) {
-      const bytes = await file.arrayBuffer()
-      const buffer = Buffer.from(bytes)
-
-      const viewLink = await uploadFileToDrive(buffer, file.name, file.type || "application/octet-stream")
+      const nodeStream = Readable.fromWeb(file.stream() as any)
+      const viewLink = await uploadFileStreamToDrive(
+        nodeStream,
+        file.name,
+        file.type || "application/octet-stream"
+      )
       if (!viewLink) {
         throw new Error("Google Drive không trả về link xem cho tệp: " + file.name)
       }

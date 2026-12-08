@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server"
 import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
-import { prisma } from "@/lib/prisma"
-import { google } from "googleapis"
-import { getSharedDriveId, getOrCreateFolder } from "@/lib/drive"
+import { getDriveClient } from "@/lib/drive"
 
 export async function POST(request: Request) {
   const session = await getServerSession(authOptions)
@@ -11,63 +9,19 @@ export async function POST(request: Request) {
 
   try {
     const { name, mimeType } = await request.json()
+    const { auth, monthFolderId } = await getDriveClient()
 
-    const emailSetting = await prisma.systemSetting.findUnique({ where: { key: "GDRIVE_CLIENT_EMAIL" } })
-    const keySetting = await prisma.systemSetting.findUnique({ where: { key: "GDRIVE_PRIVATE_KEY" } })
-    const folderSetting = await prisma.systemSetting.findUnique({ where: { key: "GDRIVE_FOLDER_ID" } })
-
-    if (!emailSetting || !keySetting || !folderSetting) {
-      return NextResponse.json({ error: "Chưa cấu hình Google Drive" }, { status: 500 })
-    }
-
-    let parsedKey = (keySetting.value || "").trim()
-    if (parsedKey.startsWith('{') && parsedKey.endsWith('}')) {
-      try {
-        const json = JSON.parse(parsedKey)
-        if (json.private_key) parsedKey = json.private_key
-      } catch(e) {}
-    }
-    const privateKey = parsedKey.replace(/^"|"$/g, '').replace(/\\n/g, '\n').replace(/\r/g, '')
-
-    const auth = new google.auth.GoogleAuth({
-      credentials: {
-        client_email: emailSetting.value,
-        private_key: privateKey,
-      },
-      scopes: ["https://www.googleapis.com/auth/drive"],
-    })
-
-    const drive = google.drive({ version: "v3", auth })
-    const folderId = folderSetting.value
-
-    // Auto-detect Shared Drive
-    const driveId = await getSharedDriveId(drive, folderId)
-
-    const date = new Date();
-    const yearStr = date.getFullYear().toString();
-    const monthStr = (date.getMonth() + 1).toString().padStart(2, "0");
-
-    const yearFolderId = await getOrCreateFolder(drive, yearStr, folderId, driveId);
-    const monthFolderId = await getOrCreateFolder(drive, monthStr, yearFolderId, driveId);
-
-    const requestBody: any = {
-      name: name,
+    const requestBody = {
+      name,
       parents: [monthFolderId]
     }
 
-    // Use standard POST fetch with the token for resumable uploads
-    // because the googleapis SDK abstracts it weirdly for resumable.
-    
     const client = await auth.getClient()
     const token = await client.getAccessToken()
 
     const fetchUrl = new URL("https://www.googleapis.com/upload/drive/v3/files")
     fetchUrl.searchParams.set("uploadType", "resumable")
     fetchUrl.searchParams.set("supportsAllDrives", "true")
-    if (driveId) {
-       // Need to append query params or put in body? But resumable standard API: 
-       // If using API v3, it supportsAllDrives=true is usually enough
-    }
 
     const startRes = await fetch(fetchUrl.toString(), {
       method: "POST",

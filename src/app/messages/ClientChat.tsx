@@ -42,6 +42,12 @@ export default function ClientChat({ currentUserId, initialConversations, users 
   
   const scrollRef = useRef<HTMLDivElement>(null)
   const eventSourceRef = useRef<EventSource | null>(null)
+  const activeConvRef = useRef<string | null>(null)
+  const lastMessageDateRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    activeConvRef.current = activeConv
+  }, [activeConv])
 
   // Load messages when switching conversation (one-time fetch)
   useEffect(() => {
@@ -61,14 +67,26 @@ export default function ClientChat({ currentUserId, initialConversations, users 
   useEffect(() => {
     if (!currentUserId) return
 
+    let isUnmounted = false
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
     const connectSSE = () => {
-      const eventSource = new EventSource(`/api/chat/stream`, { withCredentials: true })
+      if (isUnmounted) return
+      eventSourceRef.current?.close()
+
+      const query = lastMessageDateRef.current
+        ? `?lastMessageDate=${encodeURIComponent(lastMessageDateRef.current)}`
+        : ""
+      const eventSource = new EventSource(`/api/chat/stream${query}`, { withCredentials: true })
 
       eventSource.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data)
           if (payload.type === "messages") {
             const newMsgs = payload.data
+            if (newMsgs.length > 0) {
+              lastMessageDateRef.current = newMsgs[newMsgs.length - 1].createdAt
+            }
 
             // Play notification sound for messages from other users
             const hasNewOtherMsg = newMsgs.some((m: any) => m.senderId !== currentUserId)
@@ -77,19 +95,16 @@ export default function ClientChat({ currentUserId, initialConversations, users 
             }
 
             // Append messages to chat window if they belong to the active conversation
-            setActiveConv(currentActive => {
-              const msgsForActive = newMsgs.filter((m: any) => m.conversationId === currentActive)
-              if (msgsForActive.length > 0) {
-                setMessages(prev => {
-                  const existingIds = new Set(prev.map((m: any) => m.id))
-                  const deduped = msgsForActive.filter((m: any) => !existingIds.has(m.id))
-                  return deduped.length > 0 ? [...prev, ...deduped] : prev
-                })
-                // Mark as read in background
-                if (currentActive) markAsRead(currentActive)
-              }
-              return currentActive // Don't actually change state
-            })
+            const currentActive = activeConvRef.current
+            const msgsForActive = newMsgs.filter((m: any) => m.conversationId === currentActive)
+            if (msgsForActive.length > 0) {
+              setMessages(prev => {
+                const existingIds = new Set(prev.map((m: any) => m.id))
+                const deduped = msgsForActive.filter((m: any) => !existingIds.has(m.id))
+                return deduped.length > 0 ? [...prev, ...deduped] : prev
+              })
+              if (currentActive) markAsRead(currentActive).catch(() => {})
+            }
 
             // Update conversation list: bump unread counts and latest message preview
             setConversations((prev: any[]) => prev.map((c: any) => {
@@ -110,9 +125,16 @@ export default function ClientChat({ currentUserId, initialConversations, users 
       }
 
       eventSource.onerror = () => {
-        // Auto-reconnect after 3 seconds on error
         eventSource.close()
-        setTimeout(connectSSE, 3000)
+        if (eventSourceRef.current === eventSource) {
+          eventSourceRef.current = null
+        }
+        if (!isUnmounted && !reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            connectSSE()
+          }, 3000)
+        }
       }
 
       eventSourceRef.current = eventSource
@@ -121,7 +143,13 @@ export default function ClientChat({ currentUserId, initialConversations, users 
     connectSSE()
 
     return () => {
+      isUnmounted = true
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
       eventSourceRef.current?.close()
+      eventSourceRef.current = null
     }
   }, [currentUserId])
 

@@ -21,7 +21,9 @@ export default function InvestigatorEvaluatePage() {
 }
 
 async function InvestigatorDataWrapper() {
-  const evidences = await getInvestigatorEvidences()
-  const programs = await getAllProgramsPublic()
+  const [evidences, programs] = await Promise.all([
+    getInvestigatorEvidences(),
+    getAllProgramsPublic()
+  ])
   return <ClientInvestigateList initialEvidences={evidences} programs={programs} />
 }

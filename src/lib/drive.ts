@@ -2,27 +2,53 @@ import { google } from "googleapis"
 import { Readable } from "stream"
 import { prisma } from "@/lib/prisma"
 
-async function getDriveClient() {
-  const [emailSetting, keySetting, folderSetting] = await Promise.all([
-    prisma.systemSetting.findUnique({ where: { key: "GDRIVE_CLIENT_EMAIL" } }),
-    prisma.systemSetting.findUnique({ where: { key: "GDRIVE_PRIVATE_KEY" } }),
-    prisma.systemSetting.findUnique({ where: { key: "GDRIVE_FOLDER_ID" } }),
-  ])
+const DRIVE_CACHE_TTL_MS = 60_000
+let cachedContext: {
+  cacheKey: string
+  expiresAt: number
+  auth: any
+  drive: any
+  folderId: string
+  driveId?: string
+  monthFolderId: string
+} | null = null
 
-  const clientEmail = emailSetting?.value
-  const folderId = folderSetting?.value
+export async function getDriveClient() {
+  const rows = await prisma.systemSetting.findMany({
+    where: {
+      key: { in: ["GDRIVE_CLIENT_EMAIL", "GDRIVE_PRIVATE_KEY", "GDRIVE_FOLDER_ID"] }
+    }
+  })
+  const map = new Map(rows.map(r => [r.key, r.value]))
+  const clientEmail = map.get("GDRIVE_CLIENT_EMAIL")
+  const folderId = map.get("GDRIVE_FOLDER_ID")
 
-  let parsedKey = (keySetting?.value || "").trim()
+  let parsedKey = (map.get("GDRIVE_PRIVATE_KEY") || "").trim()
   if (parsedKey.startsWith("{") && parsedKey.endsWith("}")) {
     try {
       const json = JSON.parse(parsedKey)
       if (json.private_key) parsedKey = json.private_key
-    } catch (e) {}
+    } catch {}
   }
   const privateKey = parsedKey.replace(/^"|"$/g, "").replace(/\\n/g, "\n").replace(/\r/g, "")
 
   if (!clientEmail || !privateKey || !folderId) {
     throw new Error("Chưa cấu hình Google Drive trong Cài đặt hệ thống.")
+  }
+
+  const date = new Date()
+  const yearStr = date.getFullYear().toString()
+  const monthStr = (date.getMonth() + 1).toString().padStart(2, "0")
+  const cacheKey = `${clientEmail}:${privateKey.slice(-16)}:${folderId}:${yearStr}-${monthStr}`
+
+  if (cachedContext && cachedContext.cacheKey === cacheKey && cachedContext.expiresAt > Date.now()) {
+    return {
+      auth: cachedContext.auth,
+      drive: cachedContext.drive,
+      folderId: cachedContext.folderId,
+      driveId: cachedContext.driveId,
+      monthFolderId: cachedContext.monthFolderId,
+    }
   }
 
   const auth = new google.auth.GoogleAuth({
@@ -34,7 +60,21 @@ async function getDriveClient() {
   })
 
   const drive = google.drive({ version: "v3", auth })
-  return { drive, folderId }
+  const driveId = await getSharedDriveId(drive, folderId)
+  const yearFolderId = await getOrCreateFolder(drive, yearStr, folderId, driveId)
+  const monthFolderId = await getOrCreateFolder(drive, monthStr, yearFolderId, driveId)
+
+  cachedContext = {
+    cacheKey,
+    expiresAt: Date.now() + DRIVE_CACHE_TTL_MS,
+    auth,
+    drive,
+    folderId,
+    driveId,
+    monthFolderId,
+  }
+
+  return { auth, drive, folderId, driveId, monthFolderId }
 }
 
 // Detect if folderId belongs to a Shared Drive
@@ -86,20 +126,8 @@ export async function getOrCreateFolder(drive: any, folderName: string, parentId
   return createRes.data.id!;
 }
 
-export async function uploadFileToDrive(fileBuffer: Buffer, fileName: string, mimeType: string) {
-  const { drive, folderId } = await getDriveClient()
-  const driveId = await getSharedDriveId(drive, folderId)
-
-  const date = new Date();
-  const yearStr = date.getFullYear().toString();
-  const monthStr = (date.getMonth() + 1).toString().padStart(2, "0");
-
-  const yearFolderId = await getOrCreateFolder(drive, yearStr, folderId, driveId);
-  const monthFolderId = await getOrCreateFolder(drive, monthStr, yearFolderId, driveId);
-
-  const bufferStream = new Readable()
-  bufferStream.push(fileBuffer)
-  bufferStream.push(null)
+export async function uploadFileStreamToDrive(bodyStream: Readable, fileName: string, mimeType: string) {
+  const { drive, driveId, monthFolderId } = await getDriveClient()
 
   const requestBody: any = {
     name: fileName,
@@ -108,12 +136,11 @@ export async function uploadFileToDrive(fileBuffer: Buffer, fileName: string, mi
 
   const params: any = {
     requestBody,
-    media: { mimeType, body: bufferStream },
+    media: { mimeType, body: bodyStream },
     fields: "id, webViewLink",
     supportsAllDrives: true,
   }
 
-  // If it's a Shared Drive, we must include these extra params
   if (driveId) {
     params.includeItemsFromAllDrives = true
   }
@@ -121,7 +148,6 @@ export async function uploadFileToDrive(fileBuffer: Buffer, fileName: string, mi
   const response = await drive.files.create(params)
   const fileId = response.data.id
 
-  // Set public read permission
   if (fileId) {
     try {
       await drive.permissions.create({
@@ -135,4 +161,9 @@ export async function uploadFileToDrive(fileBuffer: Buffer, fileName: string, mi
   }
 
   return response.data.webViewLink || `https://drive.google.com/file/d/${fileId}/view`
+}
+
+export async function uploadFileToDrive(fileBuffer: Buffer, fileName: string, mimeType: string) {
+  const bufferStream = Readable.from(fileBuffer)
+  return uploadFileStreamToDrive(bufferStream, fileName, mimeType)
 }

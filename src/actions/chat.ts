@@ -44,29 +44,33 @@ export async function getConversations() {
     orderBy: { updatedAt: 'desc' }
   })
   
-  const formatted = await Promise.all(conversations.map(async conv => {
+  const unreadRows = conversations.length > 0
+    ? await prisma.$queryRaw<Array<{ conversationId: string; count: number }>>`
+        SELECT m."conversationId", COUNT(*)::int AS count
+        FROM "Message" m
+        INNER JOIN "ConversationParticipant" cp
+          ON cp."conversationId" = m."conversationId"
+        WHERE cp."userId" = ${currentUserId}
+          AND m."senderId" <> ${currentUserId}
+          AND m."createdAt" > GREATEST(cp."lastReadAt", COALESCE(cp."clearedAt", '1970-01-01'::timestamp))
+        GROUP BY m."conversationId"
+      `
+    : []
+  const unreadMap = new Map(unreadRows.map(r => [r.conversationId, r.count]))
+
+  const formatted = conversations.map(conv => {
     const me = conv.participants.find(p => p.userId === currentUserId)
-    
+
     let isHidden = false
     if (me?.clearedAt) {
-       if (conv.messages.length === 0 || new Date(conv.messages[0].createdAt).getTime() <= new Date(me.clearedAt).getTime()) {
-           isHidden = true
-       }
+      if (conv.messages.length === 0 || new Date(conv.messages[0].createdAt).getTime() <= new Date(me.clearedAt).getTime()) {
+        isHidden = true
+      }
     }
-    
-    let unreadCount = 0
-    if (!isHidden) {
-      const threshold = (me?.clearedAt && me.clearedAt > (me?.lastReadAt || new Date(0))) ? me.clearedAt : (me?.lastReadAt || new Date(0))
-      unreadCount = await prisma.message.count({
-        where: {
-          conversationId: conv.id,
-          senderId: { not: currentUserId },
-          createdAt: { gt: threshold }
-        }
-      })
-    }
+
+    const unreadCount = isHidden ? 0 : (unreadMap.get(conv.id) ?? 0)
     return { ...conv, unreadCount, isHidden }
-  }))
+  })
   
   return formatted.filter(c => !c.isHidden).map(c => {
     const { isHidden, ...rest } = c;
@@ -182,33 +186,17 @@ export async function sendMessage(conversationId: string, content: string) {
 export async function getTotalUnreadCount() {
   try {
     const currentUserId = await getSessionUserId()
-    const conversations = await prisma.conversation.findMany({
-      where: {
-        participants: {
-          some: { userId: currentUserId }
-        }
-      },
-      include: {
-        participants: {
-          where: { userId: currentUserId }
-        }
-      }
-    })
-    
-    let total = 0
-    for (const conv of conversations) {
-      const me = conv.participants[0]
-      const count = await prisma.message.count({
-        where: {
-          conversationId: conv.id,
-          senderId: { not: currentUserId },
-          createdAt: { gt: me?.lastReadAt || new Date(0) }
-        }
-      })
-      total += count
-    }
-    return total
-  } catch (error) {
+    const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count
+      FROM "Message" m
+      INNER JOIN "ConversationParticipant" cp
+        ON cp."conversationId" = m."conversationId"
+      WHERE cp."userId" = ${currentUserId}
+        AND m."senderId" <> ${currentUserId}
+        AND m."createdAt" > GREATEST(cp."lastReadAt", COALESCE(cp."clearedAt", '1970-01-01'::timestamp))
+    `
+    return rows[0]?.count ?? 0
+  } catch {
     return 0 // fail gracefully for public/unauthorized routes
   }
 }

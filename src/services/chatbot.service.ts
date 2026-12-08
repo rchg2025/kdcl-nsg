@@ -1,18 +1,60 @@
 import { prisma } from "@/lib/prisma"
 import { GoogleGenAI } from "@google/genai"
 
+const MAX_CONTEXT_CHARS = 35000
+const MAX_HISTORY_MESSAGES = 12
+
+let cachedAiKey: string | null = null
+let cachedAiClient: GoogleGenAI | null = null
+
+function getAiClient(apiKey: string) {
+  if (cachedAiClient && cachedAiKey === apiKey) {
+    return cachedAiClient
+  }
+  cachedAiClient = new GoogleGenAI({ apiKey })
+  cachedAiKey = apiKey
+  return cachedAiClient
+}
+
+function extractFirstFileUrl(fileUrl: string | null): string {
+  if (!fileUrl) return ""
+  try {
+    const arr = JSON.parse(fileUrl)
+    if (Array.isArray(arr) && arr.length > 0 && arr[0]?.url) {
+      return arr[0].url
+    }
+  } catch {
+    // Fallback to raw URL check
+  }
+  return fileUrl.startsWith("http") ? fileUrl : ""
+}
+
+function formatEvidenceLines(ev: any, indent: string): string {
+  const parsedFileUrl = extractFirstFileUrl(ev.fileUrl)
+  let out = `${indent}- File/Nội dung: ${ev.content || "Tệp đính kèm"}${parsedFileUrl ? ` (Link tài liệu: ${parsedFileUrl})` : ""} | Trạng thái: ${ev.status} | Người nộp: ${ev.collaborator?.name || "Ẩn danh"}\n`
+  if (ev.status === "REJECTED" && ev.rejectReason) {
+    out += `${indent}  Lý do từ chối: ${ev.rejectReason} (Người duyệt: ${ev.reviewer?.name || "Ẩn danh"})\n`
+  }
+  if (ev.evaluations && ev.evaluations.length > 0) {
+    for (const evalRecord of ev.evaluations) {
+      out += `${indent}  Đánh giá: ${evalRecord.isApproved ? "Đạt" : "Không đạt"} - Nhận xét: ${evalRecord.comments || ""} (Người đánh giá: ${evalRecord.evaluator?.name || "Ẩn danh"})\n`
+    }
+  }
+  return out
+}
+
 export async function processChatbotRequest(messages: any[], user: any) {
   // 1. Lấy cấu hình Chatbot
   const settingsRecords = await prisma.systemSetting.findMany({
     where: {
       key: {
-        in: ['CHATBOT_ENABLED', 'CHATBOT_API_KEY']
+        in: ["CHATBOT_ENABLED", "CHATBOT_API_KEY"]
       }
     }
   })
-  
+
   const settings: Record<string, string> = {}
-  settingsRecords.forEach(s => settings[s.key] = s.value)
+  settingsRecords.forEach(s => { settings[s.key] = s.value })
 
   if (settings["CHATBOT_ENABLED"] !== "true") {
     throw new Error("Chatbot AI hiện đang bị vô hiệu hoá.")
@@ -23,152 +65,149 @@ export async function processChatbotRequest(messages: any[], user: any) {
     throw new Error("Chưa cấu hình Gemini API Key. Vui lòng liên hệ Admin.")
   }
 
-  // 2. Truy xuất dữ liệu (Retrieval - RAG)
-  // Lấy danh sách Tiêu chuẩn, Tiêu chí, Minh chứng để làm ngữ cảnh
+  const isCollaborator = user.role === "COLLABORATOR"
+  const evidenceWhere: any = isCollaborator
+    ? (user.departmentId
+        ? { OR: [{ collaboratorId: user.id }, { collaborator: { departmentId: user.departmentId } }] }
+        : { collaboratorId: user.id })
+    : {}
+
+  // 2. Thống kê tổng quan bằng DB aggregation (không load toàn bộ bảng vào RAM)
+  const [totalStandards, totalCriteria, totalItems, statusCounts] = await Promise.all([
+    prisma.standard.count(),
+    prisma.criterion.count(),
+    prisma.evidenceItem.count(),
+    prisma.evidence.groupBy({
+      by: ["status"],
+      where: evidenceWhere,
+      _count: { _all: true }
+    })
+  ])
+
+  let evPending = 0
+  let evApproved = 0
+  let evRejected = 0
+  for (const row of statusCounts) {
+    if (row.status === "PENDING") evPending = row._count._all
+    else if (row.status === "APPROVED") evApproved = row._count._all
+    else if (row.status === "REJECTED") evRejected = row._count._all
+  }
+
+  // 3. Truy xuất dữ liệu có chọn lọc (chỉ select trường cần thiết, lọc theo quyền ngay ở DB)
+  const evidenceSelect = {
+    content: true,
+    fileUrl: true,
+    status: true,
+    rejectReason: true,
+    collaborator: { select: { name: true } },
+    reviewer: { select: { name: true } },
+    evaluations: {
+      orderBy: { createdAt: "desc" as const },
+      take: 3,
+      select: {
+        isApproved: true,
+        comments: true,
+        evaluator: { select: { name: true } }
+      }
+    }
+  }
+
   const standards = await prisma.standard.findMany({
-    include: {
+    orderBy: [{ year: "desc" }, { name: "asc" }],
+    select: {
+      id: true,
+      name: true,
+      description: true,
       criteria: {
-        include: {
+        orderBy: { name: "asc" },
+        select: {
+          name: true,
+          description: true,
           items: {
-            include: {
+            orderBy: { createdAt: "asc" },
+            select: {
+              name: true,
+              description: true,
               evidences: {
-                include: { 
-                  collaborator: true,
-                  reviewer: true,
-                  evaluations: {
-                    include: { evaluator: true }
-                  }
-                }
+                where: evidenceWhere,
+                orderBy: { createdAt: "desc" },
+                take: 5,
+                select: evidenceSelect
               }
             }
           },
           evidences: {
-            where: { evidenceItemId: null },
-            include: { 
-              collaborator: true,
-              reviewer: true,
-              evaluations: {
-                include: { evaluator: true }
-              }
-            }
+            where: { ...evidenceWhere, evidenceItemId: null },
+            orderBy: { createdAt: "desc" },
+            take: 5,
+            select: evidenceSelect
           }
         }
       }
     }
   })
 
-  // Tính toán thống kê cơ bản
-  let totalStandards = standards.length
-  let totalCriteria = 0
-  let totalItems = 0
-  let evPending = 0
-  let evApproved = 0
-  let evRejected = 0
+  // Sắp xếp ưu tiên các Tiêu chuẩn có chứa từ khóa trong câu hỏi mới nhất
+  const lastUserMsg = [...messages].reverse().find(m => m.role === "user")?.content?.toLowerCase() || ""
+  const keywords = lastUserMsg.split(/\s+/).filter((w: string) => w.length >= 2).slice(0, 8)
 
-  // Helper to check evidence visibility based on user role
-  const isAllowedEvidence = (ev: any) => {
-    if (user.role === 'ADMIN' || user.role === 'SUPERVISOR') return true;
-    if (user.role === 'INVESTIGATOR') return true; // Investigators can see all evidences for reference
-    if (user.role === 'COLLABORATOR') {
-      return ev.collaboratorId === user.id || ev.collaborator?.departmentId === user.departmentId;
+  const scoredStandards = standards.map(std => {
+    let score = 0
+    if (keywords.length > 0) {
+      const stdText = `${std.name} ${std.description || ""}`.toLowerCase()
+      for (const kw of keywords) {
+        if (stdText.includes(kw)) score += 3
+      }
+      for (const cri of std.criteria) {
+        const criText = `${cri.name} ${cri.description || ""}`.toLowerCase()
+        for (const kw of keywords) {
+          if (criText.includes(kw)) score += 1
+        }
+      }
     }
-    return false;
-  }
+    return { std, score }
+  }).sort((a, b) => b.score - a.score)
 
-  // Xây dựng chuỗi Context
+  // Xây dựng chuỗi Context có giới hạn kích thước an toàn
   let contextStr = "DỮ LIỆU HỆ THỐNG ĐẢM BẢO CHẤT LƯỢNG:\n\n"
-  
+  contextStr += `THỐNG KÊ TỔNG QUAN:\n- Tổng số Tiêu chuẩn: ${totalStandards}\n- Tổng số Tiêu chí: ${totalCriteria}\n- Tổng số Yêu cầu minh chứng: ${totalItems}\n- Minh chứng Đang chờ duyệt (PENDING): ${evPending}\n- Minh chứng Đã duyệt (APPROVED): ${evApproved}\n- Minh chứng Bị từ chối (REJECTED): ${evRejected}\n\n`
+
   let detailsStr = ""
-  for (const std of standards) {
-    detailsStr += `Tiêu chuẩn: ${std.name} - ${std.description || ""} (Link: /admin/criteria/${std.id})\n`
-    totalCriteria += std.criteria.length
-    
+  for (const { std } of scoredStandards) {
+    let stdBlock = `Tiêu chuẩn: ${std.name} - ${std.description || ""} (Link: /admin/criteria/${std.id})\n`
+
     for (const cri of std.criteria) {
-      detailsStr += `  + Tiêu chí: ${cri.name} - ${cri.description || ""}\n`
-      totalItems += cri.items.length
-      
-      // Minh chứng chung của Tiêu chí
+      stdBlock += `  + Tiêu chí: ${cri.name} - ${cri.description || ""}\n`
+
       if (cri.evidences && cri.evidences.length > 0) {
-        detailsStr += `    Tài liệu minh chứng chung cho Tiêu chí này:\n`
+        stdBlock += `    Tài liệu minh chứng chung cho Tiêu chí này:\n`
         for (const ev of cri.evidences) {
-          if (!isAllowedEvidence(ev)) continue;
-
-          if (ev.status === 'PENDING') evPending++
-          if (ev.status === 'APPROVED') evApproved++
-          if (ev.status === 'REJECTED') evRejected++
-          
-          let parsedFileUrl = "";
-          try {
-            if (ev.fileUrl) {
-              const arr = JSON.parse(ev.fileUrl);
-              if (Array.isArray(arr) && arr.length > 0 && arr[0].url) {
-                parsedFileUrl = arr[0].url;
-              } else if (typeof ev.fileUrl === 'string' && ev.fileUrl.startsWith('http')) {
-                parsedFileUrl = ev.fileUrl;
-              }
-            }
-          } catch (e) {
-            if (ev.fileUrl?.startsWith('http')) parsedFileUrl = ev.fileUrl;
-          }
-
-          detailsStr += `      - File/Nội dung: ${ev.content || "Tệp đính kèm"} ${parsedFileUrl ? `(Link tài liệu: ${parsedFileUrl})` : ''} | Trạng thái: ${ev.status} | Người nộp: ${ev.collaborator?.name || "Ẩn danh"}\n`
-          if (ev.status === 'REJECTED' && ev.rejectReason) {
-            detailsStr += `        Lý do từ chối: ${ev.rejectReason} (Người duyệt: ${ev.reviewer?.name || "Ẩn danh"})\n`
-          }
-          if (ev.evaluations && ev.evaluations.length > 0) {
-            for (const evalRecord of ev.evaluations) {
-              detailsStr += `        Đánh giá: ${evalRecord.isApproved ? 'Đạt' : 'Không đạt'} - Nhận xét: ${evalRecord.comments || ""} (Người đánh giá: ${evalRecord.evaluator?.name || "Ẩn danh"})\n`
-            }
-          }
+          stdBlock += formatEvidenceLines(ev, "      ")
         }
       }
 
       if (cri.items.length > 0) {
-        detailsStr += `    Danh sách các yêu cầu minh chứng:\n`
+        stdBlock += `    Danh sách các yêu cầu minh chứng:\n`
         for (const item of cri.items) {
-          detailsStr += `      - ${item.name}: ${item.description || ""}\n`
+          stdBlock += `      - ${item.name}: ${item.description || ""}\n`
           if (item.evidences && item.evidences.length > 0) {
-            detailsStr += `        Tài liệu đã nộp cho yêu cầu này:\n`
+            stdBlock += `        Tài liệu đã nộp cho yêu cầu này:\n`
             for (const ev of item.evidences) {
-              if (!isAllowedEvidence(ev)) continue;
-
-              if (ev.status === 'PENDING') evPending++
-              if (ev.status === 'APPROVED') evApproved++
-              if (ev.status === 'REJECTED') evRejected++
-              
-              let parsedFileUrl = "";
-              try {
-                if (ev.fileUrl) {
-                  const arr = JSON.parse(ev.fileUrl);
-                  if (Array.isArray(arr) && arr.length > 0 && arr[0].url) {
-                    parsedFileUrl = arr[0].url;
-                  } else if (typeof ev.fileUrl === 'string' && ev.fileUrl.startsWith('http')) {
-                    parsedFileUrl = ev.fileUrl;
-                  }
-                }
-              } catch (e) {
-                if (ev.fileUrl?.startsWith('http')) parsedFileUrl = ev.fileUrl;
-              }
-
-              detailsStr += `          * File/Nội dung: ${ev.content || "Tệp đính kèm"} ${parsedFileUrl ? `(Link tài liệu: ${parsedFileUrl})` : ''} | Trạng thái: ${ev.status} | Người nộp: ${ev.collaborator?.name || "Ẩn danh"}\n`
-              if (ev.status === 'REJECTED' && ev.rejectReason) {
-                detailsStr += `            Lý do từ chối: ${ev.rejectReason} (Người duyệt: ${ev.reviewer?.name || "Ẩn danh"})\n`
-              }
-              if (ev.evaluations && ev.evaluations.length > 0) {
-                for (const evalRecord of ev.evaluations) {
-                  detailsStr += `            Đánh giá: ${evalRecord.isApproved ? 'Đạt' : 'Không đạt'} - Nhận xét: ${evalRecord.comments || ""} (Người đánh giá: ${evalRecord.evaluator?.name || "Ẩn danh"})\n`
-                }
-              }
+              stdBlock += formatEvidenceLines(ev, "          ")
             }
           }
         }
       }
     }
-    detailsStr += "\n"
+    stdBlock += "\n"
+
+    if (detailsStr.length + stdBlock.length > MAX_CONTEXT_CHARS) {
+      detailsStr += `Tiêu chuẩn: ${std.name} (Link: /admin/criteria/${std.id}) - [${std.criteria.length} tiêu chí, xem chi tiết tại trang Tiêu chí]\n`
+    } else {
+      detailsStr += stdBlock
+    }
   }
 
-  // Ghép thống kê vào Context
-  contextStr += `THỐNG KÊ TỔNG QUAN:\n- Tổng số Tiêu chuẩn: ${totalStandards}\n- Tổng số Tiêu chí: ${totalCriteria}\n- Tổng số Yêu cầu minh chứng: ${totalItems}\n- Minh chứng Đang chờ duyệt (PENDING): ${evPending}\n- Minh chứng Đã duyệt (APPROVED): ${evApproved}\n- Minh chứng Bị từ chối (REJECTED): ${evRejected}\n\n`
   contextStr += detailsStr
 
   const systemInstruction = `Bạn là trợ lý AI chuyên môn về Đảm bảo chất lượng (QA) của trường học/tổ chức.
@@ -192,14 +231,13 @@ DỮ LIỆU HỆ THỐNG:
 ${contextStr}
 `
 
-  // 3. Gọi Gemini API
-  const ai = new GoogleGenAI({ apiKey })
-  
-  // Convert messages to GenAI format if needed
-  // The request messages format is likely { role: 'user' | 'model', content: string }
-  const formattedMessages = messages.map(msg => ({
-      role: msg.role === 'user' ? 'user' : 'model',
-      parts: [{ text: msg.content }]
+  // 4. Gọi Gemini API (giới hạn lịch sử chat gửi lên)
+  const ai = getAiClient(apiKey)
+  const recentMessages = messages.slice(-MAX_HISTORY_MESSAGES)
+
+  const formattedMessages = recentMessages.map(msg => ({
+    role: msg.role === "user" ? "user" : "model",
+    parts: [{ text: String(msg.content || "") }]
   }))
 
   const response = await ai.models.generateContent({

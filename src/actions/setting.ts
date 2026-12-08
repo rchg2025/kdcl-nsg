@@ -1,5 +1,6 @@
 "use server"
 
+import { cache } from "react"
 import { prisma } from "@/lib/prisma"
 import { checkAdmin } from "@/actions/user"
 import { revalidatePath } from "next/cache"
@@ -14,7 +15,7 @@ export async function getSettings() {
   return obj
 }
 
-export async function getPublicSettings() {
+const loadPublicSettings = cache(async () => {
   // Only return safe settings needed for public display
   const settings = await prisma.systemSetting.findMany({
     where: {
@@ -31,6 +32,10 @@ export async function getPublicSettings() {
     obj[s.key] = s.value
   })
   return obj
+})
+
+export async function getPublicSettings() {
+  return loadPublicSettings()
 }
 
 export async function updateSettings(data: Record<string, string>) {

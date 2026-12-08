@@ -10,48 +10,44 @@ import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
 import { redirect } from "next/navigation"
 import StatCharts from "@/components/dashboard/StatCharts"
-import { getDashboardStats } from "@/actions/dashboard"
 
 export default async function AdminDashboardPage() {
   const session = await getServerSession(authOptions)
   if (!session || session.user.role !== "ADMIN") redirect("/login")
 
   const [
-    userCount, 
-    standardCount, 
-    criteriaCount, 
-    approvedEvidences, 
-    rejectedEvidences, 
-    pendingEvidences
+    userCount,
+    standardCount,
+    criteriaCount,
+    invCounts
   ] = await Promise.all([
     prisma.user.count(),
     prisma.standard.count(),
     prisma.criterion.count(),
-    prisma.evidence.count({ where: { status: "APPROVED" } }),
-    prisma.evidence.count({ where: { status: "REJECTED" } }),
-    prisma.evidence.count({ where: { status: { in: ["PENDING", "REVIEWING"] } } })
+    prisma.$queryRaw<Array<{ approved: number; rejected: number }>>`
+      SELECT
+        COUNT(*) FILTER (WHERE latest."isApproved" = true)::int AS approved,
+        COUNT(*) FILTER (WHERE latest."isApproved" = false)::int AS rejected
+      FROM "Evidence" e
+      INNER JOIN LATERAL (
+        SELECT ev."isApproved"
+        FROM "Evaluation" ev
+        WHERE ev."evidenceId" = e."id"
+        ORDER BY ev."createdAt" DESC
+        LIMIT 1
+      ) latest ON true
+      WHERE e."status" = 'APPROVED'
+    `
   ])
 
-  // Get synchronized detailed stats for Investigator evaluating accuracy
-  const { summary: { invApprovedCount: invApproved, invRejectedCount: invRejected } } = await getDashboardStats()
-
+  const invApproved = invCounts[0]?.approved ?? 0
+  const invRejected = invCounts[0]?.rejected ?? 0
 
   const stats = [
     { title: "Tổng số thành viên", value: userCount.toString(), icon: Users, color: "text-blue-500", bg: "bg-blue-100 dark:bg-blue-900/30" },
     { title: "Tổng tiêu chí", value: standardCount.toString(), icon: Database, color: "text-indigo-500", bg: "bg-indigo-100 dark:bg-indigo-900/30" },
     { title: "Tổng tiêu chuẩn con", value: criteriaCount.toString(), icon: FileText, color: "text-purple-500", bg: "bg-purple-100 dark:bg-purple-900/30" },
   ]
-
-  const evStats = [
-    { title: "Minh chứng Đạt", value: approvedEvidences.toString(), icon: CheckCircle, color: "text-emerald-500", bg: "bg-emerald-100 dark:bg-emerald-900/30" },
-    { title: "Chưa Đạt / Bị không đạt", value: rejectedEvidences.toString(), icon: AlertCircle, color: "text-rose-500", bg: "bg-rose-100 dark:bg-rose-900/30" },
-    { title: "Đang chờ duyệt", value: pendingEvidences.toString(), icon: FileText, color: "text-amber-500", bg: "bg-amber-100 dark:bg-amber-900/30" },
-  ]
-
-  const recentUsers = await prisma.user.findMany({
-    take: 4,
-    orderBy: { createdAt: 'desc' }
-  })
 
   return (
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">

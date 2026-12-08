@@ -13,7 +13,12 @@ export async function POST(req: NextRequest) {
 
     const user = await prisma.user.findUnique({
       where: { id: session.user.id },
-      include: { department: true, permissions: true }
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        departmentId: true
+      }
     })
     
     if (!user) {

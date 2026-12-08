@@ -3,52 +3,68 @@ import { getServerSession } from "next-auth"
 import { authOptions } from "@/lib/auth"
 import { prisma } from "@/lib/prisma"
 
-export async function POST(req: NextRequest) {
+export async function POST(_req: NextRequest) {
   try {
     const session = await getServerSession(authOptions)
     if (!session || !session.user) {
       return NextResponse.json({ success: false }, { status: 401 })
     }
 
-    // Fetch unread notifications
-    const unreadNotifs = await prisma.notification.count({
-      where: { userId: session.user.id, isRead: false }
-    })
+    const userId = session.user.id
+    const role = session.user.role as string
+    const isReviewer = role === "ADMIN" || role === "SUPERVISOR"
+    const sixtySecondsAgo = new Date(Date.now() - 60_000)
 
-    // Fetch unread messages
-    // Unread message means:
-    // 1. Participant in conversation
-    // 2. Message sender is not me
-    // 3. Message createdAt > participant.lastReadAt
-    const participantRecords = await prisma.conversationParticipant.findMany({
-      where: { userId: session.user.id },
-      select: { conversationId: true, lastReadAt: true }
-    })
-
-    let unreadMsgs = 0
-    for (const p of participantRecords) {
-      const msgs = await prisma.message.count({
+    const [unreadNotifs, unreadMsgsRows, pendingEvidenceCount, rejectedEvalRows] = await Promise.all([
+      prisma.notification.count({
+        where: { userId, isRead: false }
+      }),
+      prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM "Message" m
+        INNER JOIN "ConversationParticipant" cp
+          ON cp."conversationId" = m."conversationId"
+        WHERE cp."userId" = ${userId}
+          AND m."senderId" <> ${userId}
+          AND m."createdAt" > GREATEST(cp."lastReadAt", COALESCE(cp."clearedAt", '1970-01-01'::timestamp))
+      `,
+      isReviewer
+        ? prisma.evidence.count({ where: { status: "PENDING" } })
+        : Promise.resolve(0),
+      isReviewer
+        ? prisma.$queryRaw<Array<{ count: number }>>`
+            SELECT COUNT(*)::int AS count
+            FROM "Evidence" e
+            WHERE e."status" = 'APPROVED'
+              AND (
+                SELECT ev."isApproved"
+                FROM "Evaluation" ev
+                WHERE ev."evidenceId" = e."id"
+                ORDER BY ev."createdAt" DESC
+                LIMIT 1
+              ) = false
+          `
+        : Promise.resolve([{ count: 0 }]),
+      prisma.user.updateMany({
         where: {
-          conversationId: p.conversationId,
-          senderId: { not: session.user.id },
-          createdAt: { gt: p.lastReadAt }
-        }
+          id: userId,
+          OR: [{ lastSeenAt: null }, { lastSeenAt: { lt: sixtySecondsAgo } }]
+        },
+        data: { lastSeenAt: new Date() }
       })
-      unreadMsgs += msgs
-    }
+    ])
 
-    // Update lastSeenAt
-    await prisma.user.update({
-      where: { id: session.user.id },
-      data: { lastSeenAt: new Date() }
-    })
+    const unreadMsgs = unreadMsgsRows[0]?.count ?? 0
+    const rejectedEvalCount = rejectedEvalRows[0]?.count ?? 0
 
-    return NextResponse.json({ 
+    return NextResponse.json({
       success: true,
       unreadNotifs,
-      unreadMsgs
+      unreadMsgs,
+      pendingEvidenceCount,
+      rejectedEvalCount
     })
-  } catch (err) {
+  } catch {
     return NextResponse.json({ success: false }, { status: 500 })
   }
 }

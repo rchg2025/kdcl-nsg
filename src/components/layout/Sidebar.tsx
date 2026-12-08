@@ -3,11 +3,10 @@
 import { useState, useEffect, useRef } from "react"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
-import { getTotalUnreadCount } from "@/actions/chat"
-import { getNotifications, getUnreadNotificationCount, markNotificationsRead } from "@/actions/notification"
-import { getPendingEvidenceCount, getRejectedEvaluationsCount } from "@/actions/supervisor"
+import { getNotifications, markNotificationsRead } from "@/actions/notification"
 import { getPublicSettings } from "@/actions/setting"
 import { getDirectImageUrl } from "@/lib/utils"
+import type { CountsPayload } from "./ActivePing"
 import { 
   LayoutDashboard, 
   Users, 
@@ -112,26 +111,25 @@ export default function Sidebar({ menuItems, role }: { menuItems: MenuItem[], ro
   }, [])
 
   useEffect(() => {
-    const fetchUnread = async () => {
-      try {
-        const [chatCount, nCount] = await Promise.all([
-          getTotalUnreadCount(),
-          getUnreadNotificationCount()
-        ])
-        setUnreadCount(chatCount)
-        setNotifCount(nCount)
-
-        if (role === "Quản trị viên" || role === "Giám sát viên" || role === "ADMIN" || role === "SUPERVISOR") {
-          const pendingCount = await getPendingEvidenceCount()
-          const rCount = await getRejectedEvaluationsCount()
-          setPendingEvidenceCount(pendingCount)
-          setRejectedEvalCount(rCount)
-        }
-      } catch (e) {}
+    const applyCounts = (counts?: CountsPayload) => {
+      if (!counts) return
+      setUnreadCount(counts.unreadMsgs)
+      setNotifCount(counts.unreadNotifs)
+      setPendingEvidenceCount(counts.pendingEvidenceCount)
+      setRejectedEvalCount(counts.rejectedEvalCount)
     }
-    fetchUnread()
-    const interval = setInterval(fetchUnread, 8000)
-    return () => clearInterval(interval)
+
+    if (window.__kdclCounts) {
+      applyCounts(window.__kdclCounts)
+    } else {
+      window.dispatchEvent(new Event("kdcl:refresh-counts"))
+    }
+
+    const handleCounts = (e: Event) => {
+      applyCounts((e as CustomEvent<CountsPayload>).detail)
+    }
+    window.addEventListener("kdcl:counts-updated", handleCounts)
+    return () => window.removeEventListener("kdcl:counts-updated", handleCounts)
   }, [])
 
   // Close panel on outside click
@@ -157,6 +155,11 @@ export default function Sidebar({ menuItems, role }: { menuItems: MenuItem[], ro
       // Mark all as read
       await markNotificationsRead()
       setNotifCount(0)
+      if (window.__kdclCounts) {
+        const updated = { ...window.__kdclCounts, unreadNotifs: 0 }
+        window.__kdclCounts = updated
+        window.dispatchEvent(new CustomEvent("kdcl:counts-updated", { detail: updated }))
+      }
     } catch (e) {}
   }
 

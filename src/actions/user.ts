@@ -22,7 +22,19 @@ export async function getUsers() {
     where: {
       email: { not: "nguyenluyen@nsg.edu.vn" }
     },
-    include: { department: true, position: true },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      departmentId: true,
+      positionId: true,
+      isActive: true,
+      avatar: true,
+      createdAt: true,
+      department: { select: { id: true, name: true } },
+      position: { select: { id: true, name: true } }
+    },
     orderBy: { createdAt: 'desc' }
   })
 }
