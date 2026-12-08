@@ -41,7 +41,17 @@ async function checkCollaborator() {
   return session.user.id
 }
 
-export async function createEvidence(data: { criterionId: string; content?: string; fileUrl?: string; evidenceItemId?: string; sharedFromId?: string }) {
+export async function createEvidence(data: {
+  criterionId: string;
+  content?: string;
+  fileUrl?: string;
+  evidenceItemId?: string;
+  sharedFromId?: string;
+  documentNumber?: string;
+  documentDate?: string;
+  issuedBy?: string;
+  documentSummary?: string;
+}) {
   const userId = await checkCollaborator()
   
   const newEvidence = await prisma.evidence.create({
@@ -62,7 +72,16 @@ export async function createEvidence(data: { criterionId: string; content?: stri
   return newEvidence
 }
 
-export async function updateEvidence(id: string, data: { content?: string; fileUrl?: string; evidenceItemId?: string; sharedFromId?: string }) {
+export async function updateEvidence(id: string, data: {
+  content?: string;
+  fileUrl?: string;
+  evidenceItemId?: string;
+  sharedFromId?: string;
+  documentNumber?: string;
+  documentDate?: string;
+  issuedBy?: string;
+  documentSummary?: string;
+}) {
   const userId = await checkCollaborator()
   
   // Verify ownership and status
@@ -157,6 +176,10 @@ export async function getCollaboratorEvidences() {
       id: true,
       content: true,
       fileUrl: true,
+      documentNumber: true,
+      documentDate: true,
+      issuedBy: true,
+      documentSummary: true,
       status: true,
       rejectReason: true,
       createdAt: true,

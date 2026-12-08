@@ -4,7 +4,8 @@ import { smartSearch } from "@/lib/utils";
 import React, { useState, useEffect, useMemo } from "react"
 import { useSearchParams } from "next/navigation"
 import { createEvidence, updateEvidence, getApprovedEvidenceForSync, getAllCriteriaForDropdown } from "@/actions/evidence"
-import { Plus, FileText, Loader2, CheckCircle2, Clock, AlertCircle, Edit2, UserCircle, Search, Filter, Link2 } from "lucide-react"
+import { processDocumentOcrAction, type OcrExtractionResult } from "@/actions/ocr"
+import { Plus, FileText, Loader2, CheckCircle2, Clock, AlertCircle, Edit2, UserCircle, Search, Filter, Link2, Sparkles, Wand2 } from "lucide-react"
 import FileAttachments from "@/components/FileAttachments"
 
 type EvidenceItem = {
@@ -17,6 +18,10 @@ type Evidence = {
   id: string
   content: string | null
   fileUrl: string | null
+  documentNumber?: string | null
+  documentDate?: string | null
+  issuedBy?: string | null
+  documentSummary?: string | null
   status: string
   rejectReason: string | null
   createdAt: Date
@@ -59,10 +64,18 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
   const [criterionId, setCriterionId] = useState("")
   const [evidenceItemId, setEvidenceItemId] = useState("")
   const [content, setContent] = useState("")
+  const [documentNumber, setDocumentNumber] = useState("")
+  const [documentDate, setDocumentDate] = useState("")
+  const [issuedBy, setIssuedBy] = useState("")
+  const [documentSummary, setDocumentSummary] = useState("")
   const [existingFiles, setExistingFiles] = useState<FileLink[]>([])
   const [selectedFiles, setSelectedFiles] = useState<File[]>([])
   const [newLinkName, setNewLinkName] = useState("")
   const [newLinkUrl, setNewLinkUrl] = useState("")
+  
+  // AI OCR States
+  const [isOcrProcessing, setIsOcrProcessing] = useState(false)
+  const [ocrResult, setOcrResult] = useState<OcrExtractionResult | null>(null)
   
   const [syncedParentEvidenceId, setSyncedParentEvidenceId] = useState<string | null>(null)
   const [editingSharedFromId, setEditingSharedFromId] = useState<string | null>(null)
@@ -199,7 +212,10 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
           smartSearch(ev.criterion?.name, searchEv),
           smartSearch(ev.criterion?.standard?.name, searchEv),
           smartSearch(ev.content, searchEv),
-          smartSearch(ev.evidenceItem?.name, searchEv)
+          smartSearch(ev.evidenceItem?.name, searchEv),
+          smartSearch(ev.documentNumber, searchEv),
+          smartSearch(ev.issuedBy, searchEv),
+          smartSearch(ev.documentSummary, searchEv)
         );
       }
       return { ev, score };
@@ -346,9 +362,28 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
       }
       
       if (editingId) {
-        await updateEvidence(editingId, { content: content || undefined, fileUrl: finalFileUrl, evidenceItemId: evidenceItemId || undefined, sharedFromId: syncedParentEvidenceId || undefined })
+        await updateEvidence(editingId, { 
+          content: content || undefined, 
+          fileUrl: finalFileUrl, 
+          evidenceItemId: evidenceItemId || undefined, 
+          sharedFromId: syncedParentEvidenceId || undefined,
+          documentNumber: documentNumber || undefined,
+          documentDate: documentDate || undefined,
+          issuedBy: issuedBy || undefined,
+          documentSummary: documentSummary || undefined
+        })
       } else {
-        await createEvidence({ criterionId, content: content || undefined, fileUrl: finalFileUrl, evidenceItemId: evidenceItemId || undefined, sharedFromId: syncedParentEvidenceId || undefined })
+        await createEvidence({ 
+          criterionId, 
+          content: content || undefined, 
+          fileUrl: finalFileUrl, 
+          evidenceItemId: evidenceItemId || undefined, 
+          sharedFromId: syncedParentEvidenceId || undefined,
+          documentNumber: documentNumber || undefined,
+          documentDate: documentDate || undefined,
+          issuedBy: issuedBy || undefined,
+          documentSummary: documentSummary || undefined
+        })
       }
       window.location.reload()
     } catch (err: any) {
@@ -385,11 +420,16 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
     setAccreditationType(ev.criterion.standard.type || "INSTITUTIONAL")
     setSelectedProgramId(ev.criterion.standard.programId || "")
     setContent(ev.content || "")
+    setDocumentNumber(ev.documentNumber || "")
+    setDocumentDate(ev.documentDate || "")
+    setIssuedBy(ev.issuedBy || "")
+    setDocumentSummary(ev.documentSummary || "")
     setExistingFiles(parseFilesForForm(ev.fileUrl))
     setSyncedParentEvidenceId(ev.sharedFrom?.id || null)
     setSelectedFiles([])
     setNewLinkName("")
     setNewLinkUrl("")
+    setOcrResult(null)
     setIsModalOpen(true)
   }
 
@@ -405,6 +445,10 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
     setSearchCriterionName("")
     setSearchItem("")
     setContent("")
+    setDocumentNumber("")
+    setDocumentDate("")
+    setIssuedBy("")
+    setDocumentSummary("")
     setExistingFiles([])
     setSyncedParentEvidenceId(null)
     setSelectedFiles([])
@@ -413,7 +457,68 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
     setAccreditationType("INSTITUTIONAL")
     setSelectedProgramId("")
     setSearchProgramName("")
+    setOcrResult(null)
     setIsModalOpen(true)
+  }
+
+  const handleTriggerOcr = async (fileToScan: File) => {
+    if (!fileToScan) return
+    setIsOcrProcessing(true)
+    setOcrResult(null)
+    try {
+      const formData = new FormData()
+      formData.append("file", fileToScan)
+      
+      const res = await processDocumentOcrAction(formData)
+      if (res.error) {
+        alert(res.error)
+        return
+      }
+
+      if (res.data) {
+        const data = res.data
+        setOcrResult(data)
+
+        // Auto-fill document fields if extracted
+        if (data.documentNumber) setDocumentNumber(data.documentNumber)
+        if (data.documentDate) setDocumentDate(data.documentDate)
+        if (data.issuedBy) setIssuedBy(data.issuedBy)
+        if (data.documentSummary) setDocumentSummary(data.documentSummary)
+
+        // Auto-fill or append content
+        if (data.suggestedContent && !content) {
+          setContent(data.suggestedContent)
+        }
+
+        // Auto-fill standard & criterion if matched
+        if (data.suggestedStandardYear && !selectedYear && !editingId) {
+          setSelectedYear(data.suggestedStandardYear)
+        }
+
+        if (data.suggestedCriterionId && !editingId) {
+          // Find standard & criterion from criteriaList
+          const matched = criteriaList.find(c => c.id === data.suggestedCriterionId)
+          if (matched) {
+            setSelectedStandardKey(`${matched.standard.year}-${matched.standard.name}`)
+            setSearchStandardName(`${matched.standard.year} - ${matched.standard.name}`)
+            setCriterionId(matched.id)
+            setSearchCriterionName(matched.name)
+
+            if (data.suggestedEvidenceItemId) {
+              const matchedItem = matched.items.find(i => i.id === data.suggestedEvidenceItemId)
+              if (matchedItem) {
+                setEvidenceItemId(matchedItem.id)
+                setSearchItem(matchedItem.name)
+              }
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      alert("Lỗi khi quét tài liệu: " + (err.message || "Lỗi không xác định"))
+    } finally {
+      setIsOcrProcessing(false)
+    }
   }
   
   
@@ -631,6 +736,25 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
                                     Minh chứng: {ev.evidenceItem.name}
                                   </div>
                                 )}
+                                {(ev.documentNumber || ev.documentDate || ev.issuedBy) && (
+                                  <div className="mb-2 p-2 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 rounded-lg text-xs space-y-1">
+                                    {ev.documentNumber && (
+                                      <div className="flex items-center gap-1.5 font-bold text-indigo-700 dark:text-indigo-400">
+                                        <span className="px-1.5 py-0.5 bg-indigo-200/60 dark:bg-indigo-900/60 rounded text-[10px] uppercase tracking-wider">Số hiệu</span>
+                                        <span>{ev.documentNumber}</span>
+                                      </div>
+                                    )}
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-500 dark:text-slate-400 text-[11px]">
+                                      {ev.documentDate && <span>Ngày: <strong className="text-slate-700 dark:text-slate-300">{ev.documentDate}</strong></span>}
+                                      {ev.issuedBy && <span>Ban hành: <strong className="text-slate-700 dark:text-slate-300">{ev.issuedBy}</strong></span>}
+                                    </div>
+                                    {ev.documentSummary && (
+                                      <p className="text-[11px] text-slate-600 dark:text-slate-400 italic line-clamp-2 mt-0.5">
+                                        "{ev.documentSummary}"
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
                                 <div className="text-sm text-slate-600 dark:text-slate-400 whitespace-pre-wrap">
                                   {ev.content || ev.sharedFrom?.content || "Không có nội dung mô tả"}
                                 </div>
@@ -814,6 +938,72 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
             
             <form onSubmit={handleCreate} className="flex flex-col flex-1 overflow-hidden">
               <div className="p-6 space-y-4 overflow-y-auto">
+              {/* AI OCR Smart Extraction Banner */}
+              {!editingId && (
+                <div className="relative overflow-hidden p-4 rounded-2xl bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-pink-500/10 border border-indigo-200/80 dark:border-indigo-800/80">
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 text-white flex items-center justify-center shadow-md shadow-indigo-500/30 shrink-0">
+                        {isOcrProcessing ? <Loader2 size={20} className="animate-spin" /> : <Sparkles size={20} />}
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                          ✨ AI OCR - Tự động quét & Phân loại minh chứng
+                        </h4>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          Tải lên tệp PDF hoặc ảnh văn bản để AI tự động trích xuất Số hiệu, Ngày, Trích yếu và gợi ý gán Tiêu chí phù hợp.
+                        </p>
+                      </div>
+                    </div>
+                    <label className={`cursor-pointer px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-xl text-xs font-semibold flex items-center gap-2 shadow-sm transition-all shrink-0 ${isOcrProcessing ? 'opacity-70 pointer-events-none' : ''}`}>
+                      {isOcrProcessing ? (
+                        <>
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>Đang quét AI...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 size={14} />
+                          <span>Chọn tệp quét AI</span>
+                        </>
+                      )}
+                      <input 
+                        type="file" 
+                        accept="application/pdf,image/*" 
+                        className="hidden" 
+                        disabled={isOcrProcessing}
+                        onChange={e => {
+                          const file = e.target.files?.[0]
+                          if (file) {
+                            // Also add to selectedFiles so it gets uploaded upon submit
+                            setSelectedFiles(prev => prev.some(f => f.name === file.name) ? prev : [...prev, file])
+                            handleTriggerOcr(file)
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {ocrResult && (
+                    <div className="mt-3 pt-3 border-t border-indigo-200/50 dark:border-indigo-800/50 text-xs flex flex-wrap items-center gap-2 text-indigo-900 dark:text-indigo-200 animate-in fade-in duration-300">
+                      <span className="font-semibold flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 size={14} /> Đã quét xong!
+                      </span>
+                      {ocrResult.confidenceScore !== undefined && (
+                        <span className="px-2 py-0.5 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded font-bold">
+                          Độ tin cậy: {ocrResult.confidenceScore}%
+                        </span>
+                      )}
+                      {ocrResult.reasoning && (
+                        <span className="italic text-slate-600 dark:text-slate-400">
+                          ({ocrResult.reasoning})
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="mb-4">
                 <label className="block text-sm font-semibold mb-2">Chọn Năm</label>
                 <select disabled={!!editingId} value={selectedYear} onChange={e => {
@@ -1036,6 +1226,64 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
                 </div>
               )}
 
+              {/* Document Identity Section */}
+              <div className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <FileText size={14} className="text-indigo-500" /> Thông tin văn bản minh chứng
+                  </span>
+                  {ocrResult && (
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                      <Sparkles size={12} /> AI đã trích xuất
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Số / Ký hiệu văn bản</label>
+                    <input 
+                      type="text" 
+                      value={documentNumber} 
+                      onChange={e => setDocumentNumber(e.target.value)} 
+                      placeholder="VD: 123/QĐ-CĐNSG" 
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-sm outline-none focus:border-[var(--primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Ngày ban hành</label>
+                    <input 
+                      type="text" 
+                      value={documentDate} 
+                      onChange={e => setDocumentDate(e.target.value)} 
+                      placeholder="VD: 15/08/2024" 
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-sm outline-none focus:border-[var(--primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Cơ quan / Người ban hành</label>
+                    <input 
+                      type="text" 
+                      value={issuedBy} 
+                      onChange={e => setIssuedBy(e.target.value)} 
+                      placeholder="VD: Hiệu trưởng" 
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-sm outline-none focus:border-[var(--primary)]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Trích yếu nội dung văn bản</label>
+                  <input 
+                    type="text" 
+                    value={documentSummary} 
+                    onChange={e => setDocumentSummary(e.target.value)} 
+                    placeholder="VD: Về việc ban hành Quy chế đào tạo..." 
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-sm outline-none focus:border-[var(--primary)]"
+                  />
+                </div>
+              </div>
+
               <div className="flex flex-col sm:flex-row sm:items-center justify-between mt-4 mb-2 gap-2">
                 <label className="block text-sm font-semibold">Nội dung giải trình / báo cáo</label>
                 {(effectiveSharedFromId || selectedEvidenceItemData) && (
@@ -1062,23 +1310,42 @@ export default function ClientEvidenceList({ initialEvidences, programs=[] }: { 
               </div>
 
               <div>
-                <label className="block text-sm font-semibold mb-2">Đính kèm Thêm Tệp tin</label>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block text-sm font-semibold">Đính kèm Thêm Tệp tin</label>
+                  {!editingId && (
+                    <span className="text-xs text-indigo-600 dark:text-indigo-400 flex items-center gap-1 font-medium">
+                      <Sparkles size={12} /> Hỗ trợ quét tự động qua AI
+                    </span>
+                  )}
+                </div>
                 <div className="space-y-3">
-                  <div className="relative">
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                     <input 
                       type="file" 
                       multiple
                       onChange={e => {
                         const files = Array.from(e.target.files || [])
-                        setSelectedFiles(files) // Hoặc [...prev, ...files] nếu muốn cộng dồn từng lần chọn
+                        setSelectedFiles(files)
                       }}
-                      className="w-full px-4 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 transition-colors"
+                      className="flex-1 px-4 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 transition-colors"
                     />
+                    {selectedFiles.length > 0 && !editingId && (
+                      <button
+                        type="button"
+                        disabled={isOcrProcessing}
+                        onClick={() => handleTriggerOcr(selectedFiles[0])}
+                        className="px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition-all shrink-0 disabled:opacity-50"
+                        title="Quét OCR tệp đầu tiên đã chọn"
+                      >
+                        {isOcrProcessing ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                        {isOcrProcessing ? "Đang quét..." : "Quét OCR AI"}
+                      </button>
+                    )}
                   </div>
                   
                   {selectedFiles.length > 0 && (
                     <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                      Đã chọn {selectedFiles.length} tệp mới để tải lên.
+                      Đã chọn {selectedFiles.length} tệp mới để tải lên: {selectedFiles.map(f => f.name).join(", ")}
                     </div>
                   )}
 

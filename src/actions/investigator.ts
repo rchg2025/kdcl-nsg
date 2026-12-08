@@ -23,6 +23,10 @@ export async function getInvestigatorEvidences() {
       id: true,
       content: true,
       fileUrl: true,
+      documentNumber: true,
+      documentDate: true,
+      issuedBy: true,
+      documentSummary: true,
       status: true,
       collaborator: { select: { name: true } },
       criterion: {

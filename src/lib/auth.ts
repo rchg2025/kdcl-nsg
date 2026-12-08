@@ -85,25 +85,33 @@ export const authOptions: NextAuthOptions = {
   events: {
     async signIn({ user, account }) {
       let userId = user?.id;
-      let userEmail = user?.email;
+      const userEmail = user?.email;
       
-      if (account?.provider === "google") {
-        const dbUser = await prisma.user.findUnique({ where: { email: user.email as string } })
-        if (dbUser) {
-          userId = dbUser.id;
-        }
-      }
+      // Execute asynchronously in background without blocking login response
+      (async () => {
+        try {
+          if (account?.provider === "google") {
+            const dbUser = await prisma.user.findUnique({ where: { email: user?.email as string } })
+            if (dbUser) {
+              userId = dbUser.id;
+            }
+          }
 
-      if (userId) {
-        // dynamic import to avoid circular dependency issues at boot time
-        const { createSystemLog } = await import('@/actions/log');
-        await createSystemLog(userId, "LOGIN", "Hệ thống (System)", `Người dùng bắt đầu phiên làm việc: ${userEmail}`);
-      }
+          if (userId) {
+            const { createSystemLog } = await import('@/actions/log');
+            await createSystemLog(userId, "LOGIN", "Hệ thống (System)", `Người dùng bắt đầu phiên làm việc: ${userEmail}`);
+          }
+        } catch (err) {
+          console.error("Non-blocking signIn log error:", err);
+        }
+      })();
     },
     async signOut({ token }) {
       if (token?.id) {
-        const { createSystemLog } = await import('@/actions/log');
-        await createSystemLog(token.id as string, "LOGOUT", "Hệ thống (System)", `Người dùng kết thúc phiên làm việc: ${token.email}`);
+        // Execute asynchronously in background without blocking logout response
+        import('@/actions/log')
+          .then(({ createSystemLog }) => createSystemLog(token.id as string, "LOGOUT", "Hệ thống (System)", `Người dùng kết thúc phiên làm việc: ${token.email}`))
+          .catch(err => console.error("Non-blocking signOut log error:", err));
       }
     }
   },

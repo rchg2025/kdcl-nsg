@@ -137,9 +137,13 @@ model Evidence {
   evidenceItem   EvidenceItem? @relation(fields: [evidenceItemId], references: [id], onDelete: Cascade)
   collaboratorId String
   collaborator   User      @relation("CollaboratorEvidence", fields: [collaboratorId], references: [id])
-  content        String?
-  fileUrl        String?
-  status         EvidenceStatus @default(PENDING)
+  content         String?
+  fileUrl         String?
+  documentNumber  String?   // Số hiệu văn bản (trích xuất OCR hoặc nhập tay)
+  documentDate    String?   // Ngày ban hành văn bản
+  issuedBy        String?   // Cơ quan / Người ban hành
+  documentSummary String?   // Trích yếu nội dung văn bản
+  status          EvidenceStatus @default(PENDING)
   rejectReason   String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
@@ -160,6 +164,7 @@ model Evidence {
   @@index([evidenceItemId])
   @@index([collaboratorId])
   @@index([status])
+  @@index([reviewerId])
   @@index([sharedFromId])
   @@index([createdAt])
 }
